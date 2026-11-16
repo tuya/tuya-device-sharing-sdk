@@ -99,3 +99,80 @@ class TokenSnapshotTest(unittest.TestCase):
         api.session.request = Mock(return_value=response)
         with self.assertRaises(customerapi.ApiRequestException):
             api.get("/devices")
+
+
+class RefreshRetryTest(unittest.TestCase):
+    def make_api(self, remaining=60):
+        return customerapi.CustomerApi(customerapi.CustomerTokenInfo({
+            "t": int(time.time() * 1000), "expire_time": remaining,
+            "access_token": "access", "refresh_token": "refresh",
+        }), "client", "user", "https://example.invalid", None)
+
+    def test_failed_refresh_is_throttled_but_requests_continue(self):
+        api = self.make_api()
+        rejected = Mock(ok=True)
+        rejected.json.return_value = {
+            "success": False, "code": "API_QPS_LIMIT_OR_DEGRADE", "msg": "limited",
+        }
+        success = Mock(ok=True)
+        success.json.return_value = {"success": True}
+        calls = []
+
+        def request(method, url, **kwargs):
+            calls.append(url)
+            return rejected if "/token/" in url else success
+
+        api.session.request = request
+        with patch.object(customerapi.time, "monotonic", return_value=100):
+            for _ in range(10):
+                self.assertEqual(api.get("/devices"), {"success": True})
+        self.assertEqual(sum("/token/" in url for url in calls), 1)
+        self.assertEqual(sum(url.endswith("/devices") for url in calls), 10)
+
+    def test_concurrent_failed_refresh_attempts_are_coalesced(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        api = self.make_api()
+        api.get = Mock(side_effect=RuntimeError("network unavailable"))
+        start = threading.Barrier(8)
+
+        def refresh():
+            start.wait(timeout=5)
+            api.refresh_access_token_if_need()
+
+        with patch.object(customerapi.time, "monotonic", return_value=100):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [pool.submit(refresh) for _ in range(8)]
+                for future in futures:
+                    future.result(timeout=5)
+        self.assertEqual(api.get.call_count, 1)
+
+    def test_retry_after_cooldown_and_success_resets_failure_state(self):
+        api = self.make_api()
+        api.get = Mock(side_effect=[None, {
+            "success": True, "t": int(time.time() * 1000),
+            "result": {"expireTime": 7200, "uid": "user",
+                       "accessToken": "new-access", "refreshToken": "new-refresh"},
+        }])
+        with patch.object(customerapi.time, "monotonic") as clock:
+            clock.return_value = 100
+            api.refresh_access_token_if_need()
+            clock.return_value = 159
+            api.refresh_access_token_if_need()
+            self.assertEqual(api.get.call_count, 1)
+            clock.return_value = 160
+            api.refresh_access_token_if_need()
+            self.assertEqual(api.get.call_count, 2)
+            self.assertEqual(api.token_info.access_token, "new-access")
+            self.assertEqual(api._refresh_retry_at, 0)
+            api.refresh_access_token_if_need()
+            self.assertEqual(api.get.call_count, 2)
+
+    def test_expired_token_failures_also_observe_cooldown(self):
+        api = self.make_api(remaining=-60)
+        api.get = Mock(side_effect=TimeoutError("request timeout"))
+        with patch.object(customerapi.time, "monotonic", return_value=100):
+            api.refresh_access_token_if_need()
+            api.refresh_access_token_if_need()
+        self.assertEqual(api.get.call_count, 1)

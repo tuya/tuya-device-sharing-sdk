@@ -52,10 +52,10 @@ class CustomerApi:
         self.client_id = client_id
         self.user_code = user_code
         self.endpoint = end_point
-        self.refresh_token = False
         self.token_listener = listener
         self._refresh_lock = threading.Lock()
         self._refreshing = threading.local()
+        self._refresh_retry_at = 0.0
 
     def __request(
         self,
@@ -98,7 +98,11 @@ class CustomerApi:
             "X-sid": sid,
             "X-time": str(t),
         }
-        if not skip_token and token_info is not None and len(token_info.access_token) > 0:
+        if (
+            not skip_token
+            and token_info is not None
+            and len(token_info.access_token) > 0
+        ):
             headers["X-token"] = token_info.access_token
 
         sign = _restful_sign(hash_key, query_encdata, body_encdata, headers)
@@ -147,19 +151,31 @@ class CustomerApi:
             now = int(time.time() * 1000)
             expired_time = self.token_info.expire_time
             remaining_sec = (expired_time - now) // 1000
-            logger.debug("refresh_access_token_if_need: token remaining=%ds", remaining_sec)
+            logger.debug(
+                "refresh_access_token_if_need: token remaining=%ds", remaining_sec
+            )
 
             if expired_time - 30 * 60 * 1000 > now:  # 30min proactive window
                 return
 
-            logger.debug("refresh_access_token_if_need: window open, attempting refresh")
+            # A failed refresh must not be retried by every waiting request.
+            # Use a monotonic clock so wall-clock adjustments cannot bypass
+            # the cooldown; keep this check under the same refresh lock.
+            if time.monotonic() < self._refresh_retry_at:
+                return
+
+            logger.debug(
+                "refresh_access_token_if_need: window open, attempting refresh"
+            )
             self._refreshing.active = True
             try:
                 # skip_token=True: X-token is not required on a refresh call (per
                 # API docs) and including it can cause sign-invalid on some server
                 # versions. Pass the flag so __request omits it cleanly without
                 # mutating shared state.
-                response = self.get("/v1.0/m/token/" + self.token_info.refresh_token, skip_token=True)
+                response = self.get(
+                    "/v1.0/m/token/" + self.token_info.refresh_token, skip_token=True
+                )
                 if response and response.get("success"):
                     result = response.get("result", {})
                     token_info = {
@@ -167,19 +183,24 @@ class CustomerApi:
                         "expire_time": result["expireTime"],
                         "uid": result["uid"],
                         "access_token": result["accessToken"],
-                        "refresh_token": result["refreshToken"]
+                        "refresh_token": result["refreshToken"],
                     }
                     self.token_info = CustomerTokenInfo(token_info)
+                    self._refresh_retry_at = 0.0
                     if self.token_listener is not None:
                         self.token_listener.update_token(token_info)
                 else:
+                    self._refresh_retry_at = time.monotonic() + 60
                     logger.error("token refresh failed")
             except Exception as e:
+                self._refresh_retry_at = time.monotonic() + 60
                 logger.error("token refresh failed: %s", e)
             finally:
                 self._refreshing.active = False
 
-    def get(self, path: str, params: dict[str, Any] | None = None, skip_token: bool = False) -> dict[str, Any]:
+    def get(
+        self, path: str, params: dict[str, Any] | None = None, skip_token: bool = False
+    ) -> dict[str, Any]:
         """Http Get.
 
         Requests the server to return specified resources.
