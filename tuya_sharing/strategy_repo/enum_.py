@@ -27,7 +27,26 @@ def convert(dp_item: tuple, config_item: dict = None) -> tuple:
     elif key_lc in enum_mappings and "value" in enum_mappings[key_lc]:
         status_value = enum_mappings[key_lc]["value"]
 
+    # A raw string value that is itself a valid member of valueDesc.range (e.g.
+    # "last", which some products do not map in enumMappingMap) is kept as-is
+    # instead of being replaced by the first range entry.
+    if status_value is None:
+        status_value = _value_in_range(config_item, dp_value)
+
     if status_value is None:
         status_value = convert_default_value(config_item)
 
     return status_key, status_value
+
+
+def _value_in_range(config_item: dict, dp_value):
+    if not isinstance(dp_value, str):
+        return None
+    try:
+        valid_range = json.loads(config_item.get("valueDesc") or "{}").get("range")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    # A string valueDesc.range would match by substring, so require a list.
+    if not isinstance(valid_range, list):
+        return None
+    return dp_value if dp_value in valid_range else None
