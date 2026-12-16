@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 import requests
-from .const import DEFAULT_TIMEOUT
+from .const import (
+    DEFAULT_TIMEOUT,
+    GET_ATTEMPTS,
+    GET_RETRY_DELAY,
+    GET_RETRY_ERROR_CODES,
+)
 from .customerlogging import logger
 from .exceptions import ApiRequestException
 import json
@@ -162,7 +167,9 @@ class CustomerApi:
     def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Http Get.
 
-        Requests the server to return specified resources.
+        Requests the server to return specified resources. A request rejected
+        with an error code in GET_RETRY_ERROR_CODES is sent again, up to
+        GET_ATTEMPTS times in all.
 
         Args:
             path (str): api path
@@ -171,7 +178,23 @@ class CustomerApi:
         Returns:
             response: response body
         """
-        return self.__request("GET", path, params, None)
+        for attempt in range(1, GET_ATTEMPTS + 1):
+            try:
+                return self.__request("GET", path, params, None)
+            except ApiRequestException as error:
+                if (
+                    str(error.error_code) not in GET_RETRY_ERROR_CODES
+                    or attempt == GET_ATTEMPTS
+                ):
+                    raise
+                logger.debug(
+                    "GET %s failed with %s (attempt %d of %d), retrying",
+                    path,
+                    error,
+                    attempt,
+                    GET_ATTEMPTS,
+                )
+                time.sleep(GET_RETRY_DELAY * attempt)
 
     def post(
         self,
