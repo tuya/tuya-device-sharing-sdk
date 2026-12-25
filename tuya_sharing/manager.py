@@ -13,6 +13,7 @@ from abc import ABCMeta, abstractmethod
 from .customerlogging import logger
 from .mq import SharingMQ
 import time
+from threading import Event, Lock
 import json
 
 PROTOCOL_DEVICE_REPORT = 4
@@ -49,6 +50,8 @@ class Manager:
         self.device_repository = DeviceRepository(self.customer_api)
         self.device_listeners: set[SharingDeviceListener] = set()
 
+        self._availability_lock = Lock()
+        self._pending_availability: dict[str, set[str]] = {}
         self.mq = None
         self.scene_repository = SceneRepository(self.customer_api)
         self.user_repository = UserRepository(self.customer_api)
@@ -91,9 +94,68 @@ class Manager:
         ]
 
         sharing_mq = SharingMQ(self.customer_api, home_ids, device)
-        sharing_mq.start()
+        sharing_mq.on_renew = self._refresh_availability
         sharing_mq.add_message_listener(self.on_message)
         self.mq = sharing_mq
+        sharing_mq.start()
+
+    def _refresh_availability(self, mq: SharingMQ, cancelled: Event):
+        """Recover offline devices whose MQTT online event was missed."""
+        with self._availability_lock:
+            if cancelled.is_set():
+                return
+            offline = {
+                device.id: device
+                for device in mq.device
+                if not device.online and self.device_map.get(device.id) is device
+            }
+            # Record the fields updated by MQTT while the request is in flight.
+            pending = {device_id: set() for device_id in offline}
+            self._pending_availability = pending
+
+        try:
+            self._query_availability(mq, cancelled, offline, pending)
+        except Exception:
+            logger.exception("Failed to refresh device availability")
+        finally:
+            with self._availability_lock:
+                pending.clear()
+
+    def _query_availability(
+        self,
+        mq: SharingMQ,
+        cancelled: Event,
+        offline: dict[str, CustomerDevice],
+        pending: dict[str, set[str]],
+    ) -> None:
+        for home_id in mq.owner_ids:
+            if not pending or cancelled.is_set():
+                return
+            # Use the same home snapshot as startup, without per-device requests.
+            try:
+                snapshots = self.device_repository.query_devices_by_home(
+                    home_id, include_metadata=False
+                )
+            except Exception:
+                logger.exception("Failed to refresh home device availability")
+                continue
+            for snapshot in snapshots:
+                if getattr(snapshot, "online", None) is not True:
+                    continue
+                with self._availability_lock:
+                    if cancelled.is_set():
+                        return
+                    reported = pending.pop(snapshot.id, None)
+                    if reported is None:
+                        continue
+                    device = offline[snapshot.id]
+                    if self.device_map.get(snapshot.id) is not device:
+                        continue
+                    for code, value in snapshot.status.items():
+                        if code not in reported:
+                            device.status[code] = value
+                    device.online = True
+                self.__update_device(device)
 
     def send_commands(self, device_id: str, commands: list[dict[str, Any]]):
         return self.device_repository.send_commands(device_id, commands)
@@ -163,6 +225,13 @@ class Manager:
         for listener in self.device_listeners:
             listener.update_device(device, updated_status_properties, dp_timestamps)
 
+    def _set_reported_status(self, device: CustomerDevice, code: str, value: Any):
+        """Protect even unchanged MQTT values from an older cloud snapshot."""
+        with self._availability_lock:
+            device.status[code] = value
+            if device.id in self._pending_availability:
+                self._pending_availability[device.id].add(code)
+
     def _on_device_report(self, device_id: str, status: list):
         device = self.device_map.get(device_id, None)
         if not device:
@@ -206,7 +275,7 @@ class Manager:
                     logger.debug(
                         f"mq _on_device_report after strategy convert code={code},value={value}"
                     )
-                    device.status[code] = value
+                    self._set_reported_status(device, code, value)
                     updated_status_properties.append(code)
                     if t := item.get("t"):
                         dp_timestamps[code] = t
@@ -215,7 +284,7 @@ class Manager:
                 if "code" in item and "value" in item:
                     code = item["code"]
                     value = item["value"]
-                    device.status[code] = value
+                    self._set_reported_status(device, code, value)
                     updated_status_properties.append(code)
 
         self.__update_device(device, updated_status_properties, dp_timestamps)
@@ -242,11 +311,10 @@ class Manager:
         if not device:
             return
 
-        if biz_code == BIZCODE_ONLINE:
-            device.online = True
-            self.__update_device(device)
-        elif biz_code == BIZCODE_OFFLINE:
-            device.online = False
+        if biz_code in (BIZCODE_ONLINE, BIZCODE_OFFLINE):
+            with self._availability_lock:
+                self._pending_availability.pop(device_id, None)
+                device.online = biz_code == BIZCODE_ONLINE
             self.__update_device(device)
         elif biz_code == BIZCODE_NAME_UPDATE:
             device.name = data["bizData"]["name"]
@@ -254,7 +322,9 @@ class Manager:
         elif biz_code == BIZCODE_DPNAME_UPDATE:
             pass
         elif biz_code == BIZCODE_DELETE:
-            del self.device_map[device_id]
+            with self._availability_lock:
+                self._pending_availability.pop(device_id, None)
+                del self.device_map[device_id]
             self.mq.un_subscribe_device(device_id, device.support_local)
             for listener in self.device_listeners:
                 listener.remove_device(device.id)

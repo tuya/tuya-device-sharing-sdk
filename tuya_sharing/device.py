@@ -104,9 +104,11 @@ class DeviceRepository:
         self.api = customer_api
         self.filter = Filter(10)
 
-    def query_devices_by_home(self, home_id: str) -> list[CustomerDevice]:
+    def query_devices_by_home(
+        self, home_id: str, *, include_metadata: bool = True
+    ) -> list[CustomerDevice]:
         response = self.api.get("/v1.0/m/life/ha/home/devices", {"homeId": home_id})
-        return self._query_devices(response)
+        return self._query_devices(response, include_metadata=include_metadata)
 
     def query_devices_by_ids(self, ids: list) -> list[CustomerDevice]:
         response = self.api.get(
@@ -114,7 +116,9 @@ class DeviceRepository:
         )
         return self._query_devices(response)
 
-    def _query_devices(self, response) -> list[CustomerDevice]:
+    def _query_devices(
+        self, response, *, include_metadata: bool = True
+    ) -> list[CustomerDevice]:
         _devices = []
         if response["success"]:
             for item in response["result"]:
@@ -126,9 +130,10 @@ class DeviceRepository:
                         value = item_status["value"]
                         status[code] = value
                 device.status = status
-                self.update_device_specification(device)
-                self.update_device_strategy_info(device)
-                self.update_device_report_type(device)
+                if include_metadata:
+                    self.update_device_specification(device)
+                    self.update_device_strategy_info(device)
+                    self.update_device_report_type(device)
                 _devices.append(device)
         return _devices
 
