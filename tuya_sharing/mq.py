@@ -44,6 +44,8 @@ class SharingMQ(threading.Thread):
         self.client = None
         self.mq_config = None
         self.message_listeners = set()
+        self.on_renew: Callable[[SharingMQ, threading.Event], None] | None = None
+        self._refresh_thread: threading.Thread | None = None
         self.owner_ids = owner_ids
         self.device = device
 
@@ -130,9 +132,14 @@ class SharingMQ(threading.Thread):
     def run(self):
         """Method representing the thread's activity which should not be used directly."""
         backoff_seconds = 1
-        while not self._stop_event.is_set():
+        renewal = False
+        while True:
+            # Each connection owns its cancellation event. A slow lookup from
+            # an old connection must stay cancelled after we reconnect.
+            self._wakeup = threading.Event()
+            if self._stop_event.is_set():
+                break
             try:
-                self._wakeup.clear()
                 self.__run_mqtt()
             except Exception as e:
                 # Includes API failures (RequestException) and connect errors
@@ -146,11 +153,28 @@ class SharingMQ(threading.Thread):
                 backoff_seconds = min(backoff_seconds * 2, 60)
                 continue
 
+            # Never make the MQTT worker wait for a cloud lookup.
+            if (
+                renewal
+                and self.on_renew
+                and not self._wakeup.is_set()
+                and not (self._refresh_thread and self._refresh_thread.is_alive())
+            ):
+                self._refresh_thread = threading.Thread(
+                    target=self.on_renew, args=(self, self._wakeup), daemon=True
+                )
+                try:
+                    self._refresh_thread.start()
+                except RuntimeError:
+                    logger.exception("Could not start device refresh")
+
             # Connected. Wait until ~60s before expiry (normal 2h renewal), or
             # until a reconnect is requested early (auth failure / drop).
             reconnect_requested = self._wakeup.wait(self.mq_config.expire_time - 60)
+            self._wakeup.set()  # Also cancel a lookup on normal expiry.
             if self._stop_event.is_set():
                 break
+            renewal = not reconnect_requested
             if reconnect_requested:
                 # Early drop/auth-failure: throttle with growing backoff so a
                 # flapping broker cannot trigger a reconnect storm (each attempt
