@@ -302,6 +302,6 @@ class SharingDeviceListener(metaclass=ABCMeta):
         """Device removed.
 
         Args:
-            device_id(str): device's id which removed
+            device_id(str): id of the removed device
         """
         pass

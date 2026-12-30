@@ -1,4 +1,4 @@
-"""Sharing Open IOT HUB which base on MQTT."""
+"""Sharing Open IOT HUB which is based on MQTT."""
 
 from __future__ import annotations
 
@@ -238,5 +238,5 @@ class SharingMQ(threading.Thread):
         self.message_listeners.add(listener)
 
     def remove_message_listener(self, listener: Callable[[dict], None]):
-        """Remvoe mqtt message listener."""
+        """Remove mqtt message listener."""
         self.message_listeners.discard(listener)

@@ -20,7 +20,7 @@ import time
 
 
 class CustomerTokenInfo:
-    """CUstomer token info.
+    """Customer token info.
 
     Attributes:
         access_token: Access token.
